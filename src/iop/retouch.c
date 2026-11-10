@@ -2769,9 +2769,62 @@ void reload_defaults(dt_iop_module_t *self)
   p->algorithm = dt_conf_get_int("plugins/darkroom/retouch/default_algo");
 }
 
+// cached geometry for clone/heal forms during modify_roi_in() so that
+// list lookups, mask source areas, and distortion transforms are computed
+// at most once per form instead of repeatedly across nested dependency passes
+typedef struct rt_clone_roi_t
+{
+  dt_masks_form_t *form;
+  int distort_mode;
+  gboolean src_valid;
+  gboolean has_src;
+  int fl_src, ft_src, fw_src, fh_src;
+  gboolean transform_valid;
+  gboolean has_transform;
+  float dx, dy, angle;
+  gboolean checked;
+} rt_clone_roi_t;
+
+static gboolean _ensure_clone_src_area(dt_iop_module_t *self,
+                                       dt_dev_pixelpipe_iop_t *piece,
+                                       const dt_iop_roi_t *roi_in,
+                                       rt_clone_roi_t *c)
+{
+  if(!c->src_valid)
+  {
+    c->src_valid = TRUE;
+    int fl = 0, ft = 0, fw = 0, fh = 0;
+    if(dt_masks_get_source_area(self, piece, c->form, &fw, &fh, &fl, &ft))
+    {
+      c->fw_src = fw * roi_in->scale;
+      c->fh_src = fh * roi_in->scale;
+      c->fl_src = fl * roi_in->scale;
+      c->ft_src = ft * roi_in->scale;
+      c->has_src = TRUE;
+    }
+  }
+  return c->has_src;
+}
+
+static gboolean _ensure_clone_transform(dt_iop_module_t *self,
+                                        dt_dev_pixelpipe_iop_t *piece,
+                                        const dt_iop_roi_t *roi_in,
+                                        rt_clone_roi_t *c)
+{
+  if(!c->transform_valid)
+  {
+    c->transform_valid = TRUE;
+    c->has_transform = rt_masks_get_transform_to_destination(
+      self, piece, roi_in, c->form, &c->dx, &c->dy, &c->angle, c->distort_mode);
+  }
+  return c->has_transform;
+}
+
 static void rt_compute_roi_in(dt_iop_module_t *self,
                               dt_dev_pixelpipe_iop_t *piece,
                               dt_iop_roi_t *roi_in,
+                              rt_clone_roi_t *clones,
+                              int *n_clones,
                               int *_roir,
                               int *_roib,
                               int *_roix,
@@ -2784,8 +2837,10 @@ static void rt_compute_roi_in(dt_iop_module_t *self,
   int roib = *_roib;
   int roix = *_roix;
   int roiy = *_roiy;
+  int clone_count = 0;
 
-  // We iterate through all forms
+  // iterate through all forms once, expanding roi_in for visible forms
+  // and collecting clone/heal forms for transitive source-dependency checks
   const dt_masks_form_t *grp = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
   if(grp && (grp->type & DT_MASKS_GROUP))
   {
@@ -2796,7 +2851,7 @@ static void rt_compute_roi_in(dt_iop_module_t *self,
       {
         const dt_mask_id_t formid = grpt->formid;
         const int index = rt_get_index_from_formid(p, formid);
-        if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_FILL)
+        if(index < 0 || p->rt_forms[index].algorithm == DT_IOP_RETOUCH_FILL)
         {
           continue;
         }
@@ -2805,6 +2860,18 @@ static void rt_compute_roi_in(dt_iop_module_t *self,
         dt_masks_form_t *form = dt_masks_get_from_id_ext(piece->pipe->forms, formid);
         if(form)
         {
+          const dt_iop_retouch_algo_type_t algo = p->rt_forms[index].algorithm;
+          rt_clone_roi_t *clone_entry = NULL;
+          if((algo == DT_IOP_RETOUCH_HEAL || algo == DT_IOP_RETOUCH_CLONE)
+             && clone_count < RETOUCH_NO_FORMS)
+          {
+            clone_entry = &clones[clone_count++];
+            *clone_entry = (rt_clone_roi_t){
+              .form = form,
+              .distort_mode = p->rt_forms[index].distort_mode
+            };
+          }
+
           // if the form is outside the roi, we just skip it
           // we get the area for the form
           int fl, ft, fw, fh;
@@ -2828,7 +2895,7 @@ static void rt_compute_roi_in(dt_iop_module_t *self,
           }
 
           // heal need the entire area
-          if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_HEAL)
+          if(algo == DT_IOP_RETOUCH_HEAL)
           {
             // we enlarge the roi if needed
             roiy = fminf(ft, roiy);
@@ -2837,55 +2904,44 @@ static void rt_compute_roi_in(dt_iop_module_t *self,
             roib = fmaxf(ft + fh, roib);
           }
           // blur need an overlap of 4 * radius (scaled)
-          if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_BLUR)
+          if(algo == DT_IOP_RETOUCH_BLUR)
           {
-            if(index >= 0)
-            {
-              const int overlap =
-                ceilf(4 * (p->rt_forms[index].blur_radius * roi_in->scale / piece->iscale));
-              if(roiy > ft)
-                roiy = MAX(roiy - overlap, ft);
-              if(roix > fl)
-                roix = MAX(roix - overlap, fl);
-              if(roir < fl + fw)
-                roir = MAX(roir + overlap, fl + fw);
-              if(roib < ft + fh)
-                roib = MAX(roib + overlap, ft + fh);
-            }
+            const int overlap =
+              ceilf(4 * (p->rt_forms[index].blur_radius * roi_in->scale / piece->iscale));
+            if(roiy > ft)
+              roiy = MAX(roiy - overlap, ft);
+            if(roix > fl)
+              roix = MAX(roix - overlap, fl);
+            if(roir < fl + fw)
+              roir = MAX(roir + overlap, fl + fw);
+            if(roib < ft + fh)
+              roib = MAX(roib + overlap, ft + fh);
           }
           // heal and clone need both source and destination areas
-          if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_HEAL
-             || p->rt_forms[index].algorithm == DT_IOP_RETOUCH_CLONE)
+          if(clone_entry
+             && _ensure_clone_transform(self, piece, roi_in, clone_entry))
           {
-            float dx = 0.f, dy = 0.f, angle = 0.f;
-            if(rt_masks_get_transform_to_destination(
-                 self, piece, roi_in, form, &dx, &dy, &angle, p->rt_forms[index].distort_mode))
-            {
-              // source region = destination box translated by (-dx, -dy)
-              roiy = fminf(ft - dy, roiy);
-              roix = fminf(fl - dx, roix);
-              roir = fmaxf(fl + fw - dx, roir);
-              roib = fmaxf(ft + fh - dy, roib);
+            const float dx = clone_entry->dx;
+            const float dy = clone_entry->dy;
+            const float angle = clone_entry->angle;
 
-              // when the source is rotated, the box above does not bound the
-              // rotated footprint. dt_masks_get_source_area already applies the
-              // source rotation (it goes through the source point generation), so
-              // it gives the true rotated source bbox -- union it in.
-              if(!feqf(angle, 0.0f, 0.01f))
-              {
-                int sfl, sft, sfw, sfh;
-                if(dt_masks_get_source_area(self, piece, form, &sfw, &sfh, &sfl, &sft))
-                {
-                  sfw *= roi_in->scale;
-                  sfh *= roi_in->scale;
-                  sfl *= roi_in->scale;
-                  sft *= roi_in->scale;
-                  roiy = fminf(sft, roiy);
-                  roix = fminf(sfl, roix);
-                  roir = fmaxf(sfl + sfw, roir);
-                  roib = fmaxf(sft + sfh, roib);
-                }
-              }
+            // source region = destination box translated by (-dx, -dy)
+            roiy = fminf(ft - dy, roiy);
+            roix = fminf(fl - dx, roix);
+            roir = fmaxf(fl + fw - dx, roir);
+            roib = fmaxf(ft + fh - dy, roib);
+
+            // when the source is rotated, the box above does not bound the
+            // rotated footprint. dt_masks_get_source_area already applies the
+            // source rotation (it goes through the source point generation), so
+            // it gives the true rotated source bbox -- union it in.
+            if(!feqf(angle, 0.0f, 0.01f)
+               && _ensure_clone_src_area(self, piece, roi_in, clone_entry))
+            {
+              roiy = fminf(clone_entry->ft_src, roiy);
+              roix = fminf(clone_entry->fl_src, roix);
+              roir = fmaxf(clone_entry->fl_src + clone_entry->fw_src, roir);
+              roib = fmaxf(clone_entry->ft_src + clone_entry->fh_src, roib);
             }
           }
         }
@@ -2893,6 +2949,7 @@ static void rt_compute_roi_in(dt_iop_module_t *self,
     }
   }
 
+  *n_clones = clone_count;
   *_roir = roir;
   *_roib = roib;
   *_roix = roix;
@@ -2904,96 +2961,61 @@ static void rt_compute_roi_in(dt_iop_module_t *self,
 static void rt_extend_roi_in_from_source_clones(dt_iop_module_t *self,
                                                 dt_dev_pixelpipe_iop_t *piece,
                                                 dt_iop_roi_t *roi_in,
-                                                const dt_mask_id_t formid_src,
-                                                const int fl_src,
-                                                const int ft_src,
-                                                const int fw_src,
-                                                const int fh_src,
+                                                rt_clone_roi_t *clones,
+                                                const int src_idx,
                                                 int *_roir,
                                                 int *_roib,
                                                 int *_roix,
                                                 int *_roiy)
 {
-  dt_iop_retouch_params_t *p = piece->data;
-  dt_develop_blend_params_t *bp = piece->blendop_data;
-
   int roir = *_roir;
   int roib = *_roib;
   int roix = *_roix;
   int roiy = *_roiy;
 
-  // We iterate through all forms
-  const dt_masks_form_t *grp = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
+  const int fl_src = clones[src_idx].fl_src;
+  const int ft_src = clones[src_idx].ft_src;
+  const int fw_src = clones[src_idx].fw_src;
+  const int fh_src = clones[src_idx].fh_src;
 
-  if(grp && (grp->type & DT_MASKS_GROUP))
+  // check all preceding clone/heal forms
+  for(int j = 0; j < src_idx; j++)
   {
-    for(const GList *forms = grp->points; forms; forms = g_list_next(forms))
+    rt_clone_roi_t *prev = &clones[j];
+    if(!_ensure_clone_src_area(self, piece, roi_in, prev)
+       || !_ensure_clone_transform(self, piece, roi_in, prev))
     {
-      const dt_masks_point_group_t *grpt = forms->data;
-      if(grpt)
-      {
-        const dt_mask_id_t formid = grpt->formid;
+      continue;
+    }
 
-        // just need the previous forms
-        if(formid == formid_src) break;
+    const int fl = prev->fl_src;
+    const int ft = prev->ft_src;
+    const int fw = prev->fw_src;
+    const int fh = prev->fh_src;
+    const float dx = prev->dx;
+    const float dy = prev->dy;
 
-        const int index = rt_get_index_from_formid(p, formid);
+    const int ft_dest = ft + dy;
+    const int fl_dest = fl + dx;
 
-        // only process clone and heal
-        if(p->rt_forms[index].algorithm != DT_IOP_RETOUCH_HEAL
-           && p->rt_forms[index].algorithm != DT_IOP_RETOUCH_CLONE)
-        {
-          continue;
-        }
+    // check if the destination of this form intersects the source of clones[src_idx]
+    const int intersects = !(ft_dest + fh < ft_src
+                             || ft_src + fh_src < ft_dest
+                             || fl_dest + fw < fl_src
+                             || fl_src + fw_src < fl_dest);
+    if(intersects)
+    {
+      // we enlarge the roi if needed
+      roiy = fminf(ft, roiy);
+      roix = fminf(fl, roix);
+      roir = fmaxf(fl + fw, roir);
+      roib = fmaxf(ft + fh, roib);
 
-        // we get the spot
-        dt_masks_form_t *form = dt_masks_get_from_id_ext(piece->pipe->forms, formid);
-        if(form)
-        {
-          // we get the source area
-          int fl, ft, fw, fh;
-          if(!dt_masks_get_source_area(self, piece, form, &fw, &fh, &fl, &ft))
-          {
-            continue;
-          }
-          fw *= roi_in->scale;
-          fh *= roi_in->scale;
-          fl *= roi_in->scale;
-          ft *= roi_in->scale;
-
-          // get the destination area
-          int fl_dest, ft_dest;
-          float dx = 0.f, dy = 0.f;
-          if(!rt_masks_get_transform_to_destination(self, piece, roi_in, form, &dx, &dy, NULL,
-                                                p->rt_forms[index].distort_mode))
-          {
-            continue;
-          }
-
-          ft_dest = ft + dy;
-          fl_dest = fl + dx;
-
-          // check if the destination of this form intersects the source of the formid_src
-          const int intersects = !(ft_dest + fh < ft_src
-                                   || ft_src + fh_src < ft_dest
-                                   || fl_dest + fw < fl_src
-                                   || fl_src + fw_src < fl_dest);
-          if(intersects)
-          {
-            // we enlarge the roi if needed
-            roiy = fminf(ft, roiy);
-            roix = fminf(fl, roix);
-            roir = fmaxf(fl + fw, roir);
-            roib = fmaxf(ft + fh, roib);
-
-            // need both source and destination areas
-            roiy = fminf(ft + dy, roiy);
-            roix = fminf(fl + dx, roix);
-            roir = fmaxf(fl + fw + dx, roir);
-            roib = fmaxf(ft + fh + dy, roib);
-          }
-        }
-      }
+      // need both source and destination areas
+      roiy = fminf(ft + dy, roiy);
+      roix = fminf(fl + dx, roix);
+      roir = fmaxf(fl + fw + dx, roir);
+      roib = fmaxf(ft + fh + dy, roib);
     }
   }
 
@@ -3008,68 +3030,43 @@ static void rt_extend_roi_in_from_source_clones(dt_iop_module_t *self,
 static void rt_extend_roi_in_for_clone(dt_iop_module_t *self,
                                        dt_dev_pixelpipe_iop_t *piece,
                                        dt_iop_roi_t *roi_in,
+                                       rt_clone_roi_t *clones,
+                                       const int n_clones,
                                        int *_roir,
                                        int *_roib,
                                        int *_roix,
                                        int *_roiy)
 {
-  dt_iop_retouch_params_t *p = piece->data;
-  dt_develop_blend_params_t *bp = piece->blendop_data;
-
   int roir = *_roir;
   int roib = *_roib;
   int roix = *_roix;
   int roiy = *_roiy;
 
-  // go through all clone and heal forms
-  const dt_masks_form_t *grp = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
-  if(grp && (grp->type & DT_MASKS_GROUP))
+  // start at 1 because index 0 has no preceding forms to depend on
+  for(int i = 1; i < n_clones; i++)
   {
-    for(const GList *forms = grp->points; forms; forms = g_list_next(forms))
+    rt_clone_roi_t *c = &clones[i];
+    if(c->checked) continue;
+
+    if(!_ensure_clone_src_area(self, piece, roi_in, c))
     {
-      dt_masks_point_group_t *grpt = forms->data;
-      if(grpt)
-      {
-        const dt_mask_id_t formid = grpt->formid;
-        const int index = rt_get_index_from_formid(p, formid);
+      c->checked = TRUE;
+      continue;
+    }
 
-        if(p->rt_forms[index].algorithm != DT_IOP_RETOUCH_HEAL
-           && p->rt_forms[index].algorithm != DT_IOP_RETOUCH_CLONE)
-        {
-          continue;
-        }
-
-        // we get the spot
-        dt_masks_form_t *form = dt_masks_get_from_id_ext(piece->pipe->forms, formid);
-        if(form == NULL)
-        {
-          continue;
-        }
-
-        // get the source area
-        int fl_src, ft_src, fw_src, fh_src;
-        if(!dt_masks_get_source_area(self, piece, form,
-                                     &fw_src, &fh_src, &fl_src, &ft_src))
-        {
-          continue;
-        }
-
-        fw_src *= roi_in->scale;
-        fh_src *= roi_in->scale;
-        fl_src *= roi_in->scale;
-        ft_src *= roi_in->scale;
-
-        // we only want to process forms already in roi_in
-        const int intersects
-            = !(roib < ft_src
-                || ft_src + fh_src < roiy
-                || roir < fl_src
-                || fl_src + fw_src < roix);
-        if(intersects)
-          rt_extend_roi_in_from_source_clones(self, piece, roi_in,
-                                              formid, fl_src, ft_src, fw_src, fh_src,
-                                              &roir, &roib, &roix, &roiy);
-      }
+    // we only want to process forms already in roi_in
+    const int intersects
+        = !(roib < c->ft_src
+            || c->ft_src + c->fh_src < roiy
+            || roir < c->fl_src
+            || c->fl_src + c->fw_src < roix);
+    if(intersects)
+    {
+      // once a form's predecessors have been unioned into roi_in, re-checking
+      // it in subsequent passes cannot add any further bounds
+      c->checked = TRUE;
+      rt_extend_roi_in_from_source_clones(self, piece, roi_in, clones, i,
+                                          &roir, &roib, &roix, &roiy);
     }
   }
 
@@ -3092,21 +3089,28 @@ void modify_roi_in(dt_iop_module_t *self,
   int roix = roi_in->x;
   int roiy = roi_in->y;
 
-  rt_compute_roi_in(self, piece, roi_in, &roir, &roib, &roix, &roiy);
+  rt_clone_roi_t clones[RETOUCH_NO_FORMS];
+  int n_clones = 0;
 
-  int roir_prev = -1, roib_prev = -1, roix_prev = -1, roiy_prev = -1;
+  rt_compute_roi_in(self, piece, roi_in, clones, &n_clones, &roir, &roib, &roix, &roiy);
 
-  while(roir != roir_prev
-        || roib != roib_prev
-        || roix != roix_prev
-        || roiy != roiy_prev)
+  if(n_clones > 1)
   {
-    roir_prev = roir;
-    roib_prev = roib;
-    roix_prev = roix;
-    roiy_prev = roiy;
+    int roir_prev = -1, roib_prev = -1, roix_prev = -1, roiy_prev = -1;
 
-    rt_extend_roi_in_for_clone(self, piece, roi_in, &roir, &roib, &roix, &roiy);
+    while(roir != roir_prev
+          || roib != roib_prev
+          || roix != roix_prev
+          || roiy != roiy_prev)
+    {
+      roir_prev = roir;
+      roib_prev = roib;
+      roix_prev = roix;
+      roiy_prev = roiy;
+
+      rt_extend_roi_in_for_clone(self, piece, roi_in, clones, n_clones,
+                                 &roir, &roib, &roix, &roiy);
+    }
   }
 
   // now we set the values
